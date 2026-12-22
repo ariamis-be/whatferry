@@ -17,16 +17,17 @@ media row's ZTITLE. Values WhatsApp sets the same on (nearly) every row are
 copied as constants.
 
 Converted: text, images, videos, audio and voice notes, documents, GIFs,
-stickers, locations, contact cards and deleted-message placeholders, into
-chats matched by JID (an Android privacy ID, "@lid", is matched by the phone
-number it maps to). Not converted yet, and counted in the report: quoted
-replies, reactions, polls, calls and system notices.
+stickers, locations, contact cards, deleted-message placeholders, quoted
+replies and emoji reactions, into chats matched by JID (an Android privacy
+ID, "@lid", is matched by the phone number it maps to). Not converted yet,
+and counted in the report: polls, calls, system notices and other add-ons.
 """
 
 import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import uuid
@@ -69,6 +70,65 @@ SESSION_CONSTANTS = {
 MEMBER_CONSTANTS = {"Z_OPT": 1, "ZISADMIN": 0, "ZCONTACTABID": 0}
 MEDIA_CONSTANTS = {"Z_OPT": 1, "ZMEDIAORIGIN": 0, "ZHACCURACY": 0.0}
 STATUS_SENT, STATUS_RECEIVED = 8, 0
+# What a quoted message with no text of its own is called on the iPhone.
+QUOTE_LABELS = {1: "Photo", 2: "Audio", 3: "Video", 4: "Contact", 5: "Location",
+                9: "Document", 13: "GIF", 20: "Sticker"}
+OWN_JID = re.compile(r"^\d{6,15}@s\.whatsapp\.net$")
+
+
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _pb_int(number: int, value: int) -> bytes:
+    return _pb_varint(number << 3) + _pb_varint(value)
+
+
+def _pb_bytes(number: int, value: bytes) -> bytes:
+    return _pb_varint(number << 3 | 2) + _pb_varint(len(value)) + value
+
+
+def _pb_str(number: int, value: str) -> bytes:
+    return _pb_bytes(number, value.encode("utf-8"))
+
+
+def encode_reply(quoted_key_id: str, text: str | None, sender_jid: str | None) -> bytes:
+    """The ZWAMEDIAITEM.ZMETADATA protobuf of a reply.
+
+    Same fields WhatsApp writes: 5 = quoted stanza id, 6 = quoted sender JID,
+    19 = quoted message proto (1 = text), 211 = 0. Quoted media is written as
+    its short label because Android's msgstore does not keep the full proto.
+    """
+    out = _pb_str(5, quoted_key_id)
+    if sender_jid:
+        out += _pb_str(6, sender_jid)
+    return out + _pb_bytes(19, _pb_str(1, text or "Message")) + _pb_int(211, 0)
+
+
+def encode_reactions(reactions: list[dict], phone_to_lid: dict[str, str]) -> bytes:
+    """The ZWAMESSAGEINFO.ZRECEIPTINFO protobuf holding only reactions.
+
+    Each entry is field 7 { 1 = reaction stanza id, 2 = sender JID (not for
+    one's own), 3 = emoji, 4 = timestamp in ms, 5 = 1, 6 = 1 if from me, 7 = 1 }.
+    """
+    items = b""
+    for r in reactions:
+        item = _pb_str(1, r["key_id"])
+        if r["sender_jid"] and not r["from_me"]:
+            item += _pb_str(2, phone_to_lid.get(r["sender_jid"], r["sender_jid"]))
+        item += _pb_str(3, r["emoji"]) + _pb_int(4, r["timestamp_ms"]) + _pb_int(5, 1)
+        if r["from_me"]:
+            item += _pb_int(6, 1)
+        items += _pb_bytes(1, item + _pb_int(7, 1))
+    return _pb_bytes(7, items)
 
 
 class ConvertError(Exception):
@@ -88,6 +148,9 @@ class Report:
     media_rows: int = 0
     media_files_copied: int = 0
     media_files_missing: int = 0
+    replies: int = 0
+    replies_without_sender: int = 0
+    reactions: int = 0
     not_converted_yet: dict[str, int] = field(default_factory=dict)
     checks: dict[str, object] = field(default_factory=dict)
     output: str = ""
@@ -151,6 +214,25 @@ class Android:
         lid_row = self.jids.get(self.phone_to_lid.get(row_id))
         return f"{lid_row['user']}@lid" if lid_row else None
 
+    def raw_jid(self, row_id: int | None) -> str | None:
+        """A JID exactly as the jid row stores it (keeping @lid as @lid)."""
+        row = self.jids.get(row_id)
+        if row is None or not row["user"]:
+            return None
+        return row["raw_string"] or f"{row['user']}@{row['server']}"
+
+    def phone_to_lid_jids(self) -> dict[str, str]:
+        """{phone JID: LID JID} from jid_map, for reply/reaction sender fields."""
+        out: dict[str, str] = {}
+        for lid_row, phone_row in self.lid_to_phone.items():
+            phone, lid = self.jids.get(phone_row), self.jids.get(lid_row)
+            if phone and lid and phone["user"] and lid["user"] and lid["server"] == "lid":
+                out[f"{phone['user']}@{phone['server']}"] = f"{lid['user']}@{lid['server']}"
+        return out
+
+    def columns(self, table: str) -> set[str]:
+        return {r[1] for r in self.db.execute(f"PRAGMA table_info('{table}')")}
+
     def table(self, name: str) -> bool:
         return self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
@@ -170,10 +252,14 @@ class Target:
         missing = {"WAChatSession", "WAMessage", "WAMediaItem", "WAGroupMember", "WAGroupInfo"} - self.ent.keys()
         if missing:
             raise ConvertError(f"not a WhatsApp ChatStorage database (missing {', '.join(sorted(missing))})")
+        tables = {"WAChatSession": "ZWACHATSESSION", "WAMessage": "ZWAMESSAGE", "WAMediaItem": "ZWAMEDIAITEM",
+                  "WAGroupMember": "ZWAGROUPMEMBER", "WAGroupInfo": "ZWAGROUPINFO"}
+        self.has_message_info = "WAMessageInfo" in self.ent and bool(
+            self.db.execute("PRAGMA table_info('ZWAMESSAGEINFO')").fetchall())
+        if self.has_message_info:
+            tables["WAMessageInfo"] = "ZWAMESSAGEINFO"
         self.next_pk = {name: (self.db.execute(f"SELECT max(Z_PK) FROM {table}").fetchone()[0] or 0) + 1
-                        for name, table in (("WAChatSession", "ZWACHATSESSION"), ("WAMessage", "ZWAMESSAGE"),
-                                            ("WAMediaItem", "ZWAMEDIAITEM"), ("WAGroupMember", "ZWAGROUPMEMBER"),
-                                            ("WAGroupInfo", "ZWAGROUPINFO"))}
+                        for name, table in tables.items()}
         # A JID can have a deleted or hidden session left beside the live one:
         # listed first, so the live one is the one kept.
         self.sessions = {r["ZCONTACTJID"]: r["Z_PK"] for r in self.db.execute(
@@ -199,9 +285,44 @@ class Target:
         self.db.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", list(values.values()))
 
 
+def _normalise_owner_jid(value: str | None) -> str | None:
+    owner = (value or "").strip()
+    if not owner:
+        return None
+    if "@" not in owner:
+        owner = f"{owner}@s.whatsapp.net"
+    if not (OWN_JID.match(owner) or re.fullmatch(r"\d+@lid", owner)):
+        raise ConvertError("--owner-jid must be a phone JID like 1234567890@s.whatsapp.net, its digits, or a @lid")
+    return owner
+
+
+def _iphone_phone_to_lid(ios_db: Path) -> dict[str, str]:
+    """{phone JID: @lid} from the iPhone account's LID.sqlite beside its ChatStorage, when extracted."""
+    out: dict[str, str] = {}
+    lid_db = ios_db.with_name("LID.sqlite")
+    if not lid_db.is_file():
+        return out
+    try:
+        with closing(sqlite3.connect(sqlite_summary.read_only_uri(lid_db), uri=True)) as db:
+            for ident, phone in db.execute(
+                    "SELECT ZIDENTIFIER, ZPHONENUMBER FROM ZWAZACCOUNT WHERE ZPHONENUMBER IS NOT NULL"):
+                digits = re.sub(r"\D", "", str(phone or ""))
+                if digits and ident and str(ident).endswith("@lid"):
+                    out.setdefault(f"{digits}@s.whatsapp.net", str(ident))
+    except sqlite3.Error:
+        return {}
+    return out
+
+
 def convert(android_db: Path, ios_db: Path, media_root: Path | None, account_folder: str | None = None,
-            android_app: str | None = None) -> tuple[Report, Path]:
-    """Merge the Android history into a copy of the iPhone account's ChatStorage.sqlite."""
+            android_app: str | None = None, owner_jid: str | None = None) -> tuple[Report, Path]:
+    """Merge the Android history into a copy of the iPhone account's ChatStorage.sqlite.
+
+    owner_jid is the account's own phone JID (or digits, or @lid); it is the
+    sender written on quoted replies to one's own messages. Without it those
+    replies are still converted, with no sender on the quote.
+    """
+    owner = _normalise_owner_jid(owner_jid)
     checked = compatible(compat.check_android(android_db, android_app), compat.check_ios(ios_db))
     run = workdir.new_run("convert")
     out = run / "files"
@@ -215,20 +336,74 @@ def convert(android_db: Path, ios_db: Path, media_root: Path | None, account_fol
     # Files land where the account keeps them: data/<id>/Message/Media for a
     # further account, Message/Media for the main one.
     media_out = out / (account_folder or "") / "Message" / "Media"
+    phone_to_lid = android.phone_to_lid_jids()
+    for phone, lid in _iphone_phone_to_lid(ios_db).items():
+        phone_to_lid.setdefault(phone, lid)
+    quotes = _load_quotes(android)
+    reactions = _load_reactions(android)
 
     with closing(android.db), closing(target.db):
         target.db.execute("BEGIN")
         sessions = _sessions(android, target, report)
-        _messages(android, target, sessions, media_root, media_out, report)
+        _messages(android, target, sessions, media_root, media_out, report, owner, phone_to_lid,
+                  quotes, reactions)
         touched = sorted(set(sessions.values()))
         _resort(target, touched)
         _session_summaries(target, touched)
         _primary_keys(target)
         target.db.commit()
-        report.not_converted_yet = _not_converted(android)
+        report.not_converted_yet = _not_converted(android, report)
         report.checks = check(target.db)
     workdir.write_private(run / "report.json", json.dumps(report.as_dict(), indent=2).encode())
     return report, run
+
+
+def _load_quotes(android: Android) -> dict[int, dict]:
+    """Android message row id -> the message it quotes, from message_quoted."""
+    if not android.table("message_quoted"):
+        return {}
+    cols = android.columns("message_quoted")
+    if not {"message_row_id", "key_id"} <= cols:
+        return {}
+    sender = ("q.sender_jid_row_id" if "sender_jid_row_id" in cols else "NULL")
+    sql = (f"SELECT q.message_row_id AS parent, q.key_id AS key_id, "
+           f"{'q.from_me' if 'from_me' in cols else 'NULL'} AS from_me, "
+           f"{'q.text_data' if 'text_data' in cols else 'NULL'} AS text, "
+           f"{'q.message_type' if 'message_type' in cols else 'NULL'} AS mtype, "
+           f"j.raw_string AS sender "
+           f"FROM message_quoted q LEFT JOIN jid j ON j._id = {sender}")
+    out: dict[int, dict] = {}
+    for row in android.db.execute(sql):
+        if not row["key_id"]:
+            continue
+        out[row["parent"]] = {"key_id": row["key_id"], "from_me": bool(row["from_me"]),
+                              "text": row["text"], "type": row["mtype"], "sender": row["sender"]}
+    return out
+
+
+def _load_reactions(android: Android) -> dict[int, list[dict]]:
+    """Android message row id -> reactions on it, from message_add_on + message_add_on_reaction."""
+    if not (android.table("message_add_on") and android.table("message_add_on_reaction")):
+        return {}
+    add_cols, reaction_cols = android.columns("message_add_on"), android.columns("message_add_on_reaction")
+    if not ({"_id", "parent_message_row_id", "key_id"} <= add_cols
+            and {"message_add_on_row_id", "reaction"} <= reaction_cols):
+        return {}
+    sender = "a.sender_jid_row_id" if "sender_jid_row_id" in add_cols else "NULL"
+    sql = (f"SELECT a.parent_message_row_id AS parent, a.key_id AS key_id, r.reaction AS emoji, "
+           f"{'a.from_me' if 'from_me' in add_cols else 'NULL'} AS from_me, "
+           f"{'r.sender_timestamp' if 'sender_timestamp' in reaction_cols else 'NULL'} AS ts, "
+           f"j.raw_string AS sender "
+           f"FROM message_add_on a JOIN message_add_on_reaction r ON r.message_add_on_row_id = a._id "
+           f"LEFT JOIN jid j ON j._id = {sender}")
+    out: dict[int, list[dict]] = {}
+    for row in android.db.execute(sql):
+        if not row["emoji"] or not row["key_id"]:
+            continue   # an empty reaction means it was taken back
+        out.setdefault(row["parent"], []).append({
+            "key_id": row["key_id"], "emoji": row["emoji"], "from_me": bool(row["from_me"]),
+            "timestamp_ms": int(row["ts"] or 0), "sender_jid": row["sender"]})
+    return out
 
 
 def _sessions(android: Android, target: Target, report: Report) -> dict[int, int]:
@@ -292,13 +467,17 @@ def _member(android: Android, target: Target, session: int, sender_row: int, rep
 
 
 def _messages(android: Android, target: Target, sessions: dict[int, int], media_root: Path | None,
-              media_out: Path, report: Report) -> None:
+              media_out: Path, report: Report, owner_jid: str | None = None,
+              phone_to_lid: dict[str, str] | None = None, quotes: dict[int, dict] | None = None,
+              reactions: dict[int, list[dict]] | None = None) -> None:
     has = {t: android.table(t) for t in ("message_media", "message_location", "message_vcard")}
     rows = android.db.execute(
         "SELECT m._id, m.chat_row_id, m.from_me, m.key_id, m.sender_jid_row_id, m.timestamp, m.message_type, "
         "m.text_data, m.starred FROM message m ORDER BY m.chat_row_id, m.timestamp, m._id").fetchall()
     converted, skipped = Counter(), Counter()
     session_jid = {pk: jid for jid, pk in target.sessions.items()}
+    phone_to_lid = phone_to_lid or {}
+    quotes, reactions = quotes or {}, reactions or {}
     for m in rows:
         report.android_messages += 1
         ios_type = TYPES.get(m["message_type"])
@@ -316,6 +495,21 @@ def _messages(android: Android, target: Target, sessions: dict[int, int], media_
         if group and not from_me and m["sender_jid_row_id"]:
             member = _member(android, target, session, m["sender_jid_row_id"], report)
         sender_jid = android.jid(m["sender_jid_row_id"]) if group and not from_me else chat_jid
+
+        quote = quotes.get(m["_id"])
+        reply_meta = None
+        if quote:
+            if quote["from_me"]:
+                reply_sender = owner_jid
+            else:
+                reply_sender = quote["sender"] or (None if group else chat_jid)
+            if not reply_sender:
+                report.replies_without_sender += 1
+            label = quote["text"] or QUOTE_LABELS.get(int(quote["type"] or 0), "Message")
+            reply_meta = encode_reply(quote["key_id"], label,
+                                      phone_to_lid.get(reply_sender, reply_sender) if reply_sender else None)
+            report.replies += 1
+
         pk = target.pk("WAMessage")
         values = MESSAGE_CONSTANTS | {
             "Z_PK": pk, "Z_ENT": target.ent["WAMessage"], "ZISFROMME": int(from_me),
@@ -329,19 +523,43 @@ def _messages(android: Android, target: Target, sessions: dict[int, int], media_
         target.insert("ZWAMESSAGE", values)
         target.stanzas.add((session, m["key_id"]))
         if ios_type in MEDIA_TYPES:
-            media = _media_item(android, target, has, m, pk, ios_type, chat_jid, media_root, media_out, report)
+            media = _media_item(android, target, has, m, pk, ios_type, chat_jid, media_root, media_out, report,
+                                reply_metadata=reply_meta)
             target.db.execute("UPDATE ZWAMESSAGE SET ZMEDIAITEM = ? WHERE Z_PK = ?", (media, pk))
+        elif reply_meta:
+            # A text message carries a quoted reply in a media item with only ZMETADATA.
+            media = target.pk("WAMediaItem")
+            target.insert("ZWAMEDIAITEM", MEDIA_CONSTANTS | {
+                "Z_PK": media, "Z_ENT": target.ent["WAMediaItem"], "ZMESSAGE": pk, "ZMETADATA": reply_meta})
+            target.db.execute("UPDATE ZWAMESSAGE SET ZMEDIAITEM = ? WHERE Z_PK = ?", (media, pk))
+            report.media_rows += 1
+
+        msg_reactions = reactions.get(m["_id"])
+        if msg_reactions and target.has_message_info:
+            entries = []
+            for r in msg_reactions:
+                sender = None if r["from_me"] else (r["sender_jid"] or (None if group else chat_jid))
+                entries.append(r | {"sender_jid": sender})
+            info_pk = target.pk("WAMessageInfo")
+            target.insert("ZWAMESSAGEINFO", {
+                "Z_PK": info_pk, "Z_ENT": target.ent["WAMessageInfo"], "Z_OPT": 1, "ZMESSAGE": pk,
+                "ZRECEIPTINFO": encode_reactions(entries, phone_to_lid)})
+            target.db.execute("UPDATE ZWAMESSAGE SET ZMESSAGEINFO = ? WHERE Z_PK = ?", (info_pk, pk))
+            report.reactions += len(msg_reactions)
         converted[str(ios_type)] += 1
     report.converted = dict(converted)
     report.skipped = dict(skipped)
 
 
 def _media_item(android: Android, target: Target, has: dict, m, message_pk: int, ios_type: int, chat_jid: str,
-                media_root: Path | None, media_out: Path, report: Report) -> int:
+                media_root: Path | None, media_out: Path, report: Report,
+                reply_metadata: bytes | None = None) -> int:
     pk = target.pk("WAMediaItem")
     row = android.db.execute("SELECT * FROM message_media WHERE message_row_id = ?", (m["_id"],)).fetchone() \
         if has["message_media"] else None
     values = MEDIA_CONSTANTS | {"Z_PK": pk, "Z_ENT": target.ent["WAMediaItem"], "ZMESSAGE": message_pk}
+    if reply_metadata:
+        values["ZMETADATA"] = reply_metadata
     if row is not None:
         # Columns come and go between WhatsApp versions: read what's there.
         col = dict(row)
@@ -432,31 +650,44 @@ def _session_summaries(target: Target, sessions: list[int]) -> None:
         if last is None:
             continue  # a chat whose every message was of a kind not converted yet
         count = target.db.execute("SELECT count(*) FROM ZWAMESSAGE WHERE ZCHATSESSION = ?", (session,)).fetchone()[0]
+        # ZSORT is 1..n; WhatsApp gives the next incoming message ZSORT =
+        # ZMESSAGECOUNTER, so the counter must be at least n + 1 (native sessions
+        # on a real iPhone carry counter = max(ZSORT) + 1).
         target.db.execute(
             "UPDATE ZWACHATSESSION SET ZLASTMESSAGE = ?, ZLASTMESSAGEDATE = ?, ZLASTMESSAGETEXT = ?, "
             "ZMESSAGECOUNTER = max(coalesce(ZMESSAGECOUNTER, 0), ?) WHERE Z_PK = ?",
-            (last["Z_PK"], last["ZMESSAGEDATE"], last["ZTEXT"] or "", count, session))
+            (last["Z_PK"], last["ZMESSAGEDATE"], last["ZTEXT"] or "", count + 1, session))
 
 
 def _primary_keys(target: Target) -> None:
     """Core Data hands out the next Z_PK from Z_PRIMARYKEY.Z_MAX: keep it ahead of every row."""
-    for name, table in (("WAChatSession", "ZWACHATSESSION"), ("WAMessage", "ZWAMESSAGE"), ("WAMediaItem", "ZWAMEDIAITEM"),
-                        ("WAGroupMember", "ZWAGROUPMEMBER"), ("WAGroupInfo", "ZWAGROUPINFO")):
+    pairs = [("WAChatSession", "ZWACHATSESSION"), ("WAMessage", "ZWAMESSAGE"), ("WAMediaItem", "ZWAMEDIAITEM"),
+             ("WAGroupMember", "ZWAGROUPMEMBER"), ("WAGroupInfo", "ZWAGROUPINFO")]
+    if target.has_message_info:
+        pairs.append(("WAMessageInfo", "ZWAMESSAGEINFO"))
+    for name, table in pairs:
         target.db.execute(f"UPDATE Z_PRIMARYKEY SET Z_MAX = max(Z_MAX, (SELECT coalesce(max(Z_PK), 0) FROM {table})) "
                           "WHERE Z_NAME = ?", (name,))
 
 
-def _not_converted(android: Android) -> dict[str, int]:
+def _not_converted(android: Android, report: Report | None = None) -> dict[str, int]:
+    converted_replies = report.replies if report else 0
+    converted_reactions = report.reactions if report else 0
     out = {}
-    for label, table in (("quoted replies", "message_quoted"), ("reactions and other add-ons", "message_add_on")):
+    for label, table, done in (("quoted replies", "message_quoted", converted_replies),
+                               ("reactions and other add-ons", "message_add_on", converted_reactions)):
         if android.table(table):
-            out[label] = android.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            left = android.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] - done
+            if left > 0:
+                out[label] = left
     return out
 
 
 def check(db: sqlite3.Connection) -> dict[str, object]:
     """Consistency of the merged database: what WhatsApp would trip over first."""
     one = lambda sql: db.execute(sql).fetchone()[0]
+    has_info = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ZWAMESSAGEINFO'").fetchone() is not None
+    when_info = " WHEN 'WAMessageInfo' THEN (SELECT coalesce(max(Z_PK), 0) FROM ZWAMESSAGEINFO)" if has_info else ""
     return {
         "integrity": one("PRAGMA integrity_check"),
         "messages without a chat": one("SELECT count(*) FROM ZWAMESSAGE m LEFT JOIN ZWACHATSESSION c ON c.Z_PK = m.ZCHATSESSION WHERE c.Z_PK IS NULL"),
@@ -475,7 +706,7 @@ def check(db: sqlite3.Connection) -> dict[str, object]:
             "WHEN 'WAChatSession' THEN (SELECT max(Z_PK) FROM ZWACHATSESSION) "
             "WHEN 'WAMediaItem' THEN (SELECT max(Z_PK) FROM ZWAMEDIAITEM) "
             "WHEN 'WAGroupMember' THEN (SELECT max(Z_PK) FROM ZWAGROUPMEMBER) "
-            "WHEN 'WAGroupInfo' THEN (SELECT max(Z_PK) FROM ZWAGROUPINFO) ELSE 0 END"),
+            "WHEN 'WAGroupInfo' THEN (SELECT max(Z_PK) FROM ZWAGROUPINFO)" + when_info + " ELSE 0 END"),
         "messages": one("SELECT count(*) FROM ZWAMESSAGE"),
         "chats": one("SELECT count(*) FROM ZWACHATSESSION"),
         "first message": _date(one("SELECT min(ZMESSAGEDATE) FROM ZWAMESSAGE WHERE ZMESSAGEDATE > 0")),

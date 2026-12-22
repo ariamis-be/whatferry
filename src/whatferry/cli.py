@@ -119,6 +119,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--media", type=Path, help="folder with the account's WhatsApp/Media contents "
                                                "(e.g. ~/whatferry-android/media/account-1001)")
     c.add_argument("--account-folder", help="data/<id> folder of a second iPhone account (omit for the main one)")
+    c.add_argument("--owner-jid", help="the account's own phone number or JID (e.g. 32470000111@s.whatsapp.net), "
+                                       "used as the sender of quoted replies to your own messages")
     c.set_defaults(run=_convert)
 
     s = sides.add_parser("schema", help="WhatsApp's database layouts whatferry knows").add_subparsers(
@@ -148,12 +150,16 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _convert(args) -> int:
-    report, run = convert.convert(args.android_db, args.ios_db, args.media, args.account_folder)
+    report, run = convert.convert(args.android_db, args.ios_db, args.media, args.account_folder,
+                                  owner_jid=args.owner_jid)
     print(f"Converted {sum(report.converted.values())} of {report.android_messages} Android messages")
     print(f"  chats: {report.chats_matched} matched, {report.chats_created} created; "
           f"group members added: {report.members_created}")
     print(f"  media: {report.media_rows} items, {report.media_files_copied} files placed, "
           f"{report.media_files_missing} missing" + ("" if args.media else " (no --media given)"))
+    if report.replies or report.reactions:
+        extra = f" ({report.replies_without_sender} without a quote sender)" if report.replies_without_sender else ""
+        print(f"  replies: {report.replies}{extra}, reactions: {report.reactions}")
     if report.skipped:
         print(f"  not converted (other kinds): {sum(report.skipped.values())}")
     for label, n in report.not_converted_yet.items():

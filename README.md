@@ -143,13 +143,15 @@ Android privacy ID (`@lid`) by the phone number it maps to; history lands
 before anything the iPhone account already has.
 
 Converted: text, images, videos, audio and voice notes, documents, GIFs,
-stickers, locations, contact cards, deleted-message placeholders. Not yet:
-quoted replies, reactions, polls, calls, system notices (all counted in the
-report). Left empty, pending a test on a phone: the search index ID
-(ZDOCID), media download keys and the ZMETADATA thumbnail blob. Search in
-WhatsApp on the iPhone may not find the moved messages until it rebuilds its
-own index: that index uses a tokenizer only the app has, so whatferry can't
-add to it.
+stickers, locations, contact cards, deleted-message placeholders, quoted
+replies and emoji reactions. Not yet: polls, calls, system notices and
+other add-ons (all counted in the report). For quoted replies to your own
+messages, pass your account's own number/JID with `--owner-jid` (for
+example `--owner-jid 32470000111`) so the quote names you as its sender.
+Left empty, pending a test on a phone: the search index ID (ZDOCID), media
+download keys and the ZMETADATA thumbnail blob. Search in WhatsApp on the
+iPhone may not find the moved messages until it rebuilds its own index: that
+index uses a tokenizer only the app has, so whatferry can't add to it.
 
 ## Writing the result into a backup
 

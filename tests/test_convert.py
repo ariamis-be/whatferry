@@ -199,7 +199,9 @@ def test_history_sorts_before_what_the_account_already_had(converted):
     order = [r[0] for r in db.execute("SELECT ZSTANZAID FROM ZWAMESSAGE WHERE ZCHATSESSION = 1 ORDER BY ZSORT")]
     assert order == ["k-g1", "k-g2", "k-g3", "k-g4", "k-g5", "sys1"]
     session = one(db, "SELECT * FROM ZWACHATSESSION WHERE Z_PK = 1")
-    assert session["ZLASTMESSAGE"] == 1 and session["ZMESSAGECOUNTER"] == 6
+    # ZSORT is 1..6; the next incoming message takes ZMESSAGECOUNTER (7) as
+    # its ZSORT, matching native sessions whose counter is max(ZSORT) + 1.
+    assert session["ZLASTMESSAGE"] == 1 and session["ZMESSAGECOUNTER"] == 7
 
 
 def test_media_rows_and_files(converted, inputs):
@@ -274,3 +276,99 @@ def test_cli(inputs, capsys):
     assert "Converted 10 of 14 Android messages" in out and "no problems" in out
     for secret in ("hello", "from a member", "Brussels"):
         assert secret not in out
+
+
+REPLY_ANDROID = f"""
+CREATE TABLE jid (_id INTEGER PRIMARY KEY, user TEXT, server TEXT, raw_string TEXT);
+CREATE TABLE jid_map (lid_row_id INTEGER, jid_row_id INTEGER, sort_id INTEGER);
+CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, archived INTEGER, created_timestamp INTEGER);
+CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, from_me INTEGER, key_id TEXT, sender_jid_row_id INTEGER,
+                      timestamp INTEGER, message_type INTEGER, text_data TEXT, starred INTEGER);
+CREATE TABLE message_quoted (message_row_id INTEGER PRIMARY KEY, chat_row_id INTEGER, parent_message_chat_row_id INTEGER,
+                             from_me INTEGER, sender_jid_row_id INTEGER, key_id TEXT, timestamp INTEGER,
+                             message_type INTEGER, origin INTEGER, text_data TEXT);
+CREATE TABLE message_add_on (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, from_me INTEGER, key_id TEXT,
+                             message_add_on_type INTEGER, parent_message_row_id INTEGER, sender_jid_row_id INTEGER,
+                             timestamp INTEGER);
+CREATE TABLE message_add_on_reaction (message_add_on_row_id INTEGER, reaction TEXT, sender_timestamp INTEGER);
+CREATE TABLE props (key TEXT, value TEXT);
+INSERT INTO props VALUES ('user_push_name', 'Me');
+INSERT INTO jid VALUES
+  (1, '32479999999', 's.whatsapp.net', '32479999999@s.whatsapp.net'),
+  (2, '777001', 'lid', '777001@lid'),
+  (3, '32470000111', 's.whatsapp.net', '32470000111@s.whatsapp.net'),
+  (4, '999111', 'lid', '999111@lid'),
+  (5, '120363000', 'g.us', '120363000@g.us'),
+  (6, '32470000333', 's.whatsapp.net', '32470000333@s.whatsapp.net'),
+  (7, '888222', 'lid', '888222@lid');
+INSERT INTO jid_map VALUES (2, 1, 1), (4, 3, 2), (7, 6, 3);
+INSERT INTO chat VALUES (10, 5, 'Family', 0, {T0}), (11, 3, NULL, 0, {T0});
+INSERT INTO message VALUES
+  (1, 10, 0, 'k-q1', 6, {T0 + 1000}, 0, 'reply to bob', 0),
+  (2, 11, 1, 'k-q2', 0, {T0 + 2000}, 0, 'my reply', 0),
+  (3, 10, 1, 'k-q3', 0, {T0 + 3000}, 0, 'photo reply', 0);
+INSERT INTO message_quoted VALUES
+  (1, 10, 10, 0, 6, 'QUOTED-BOB', {T0 + 500}, 0, 0, 'bob says hi'),
+  (2, 11, 11, 1, 1, 'QUOTED-ME', {T0 + 600}, 0, 0, 'my earlier text'),
+  (3, 10, 10, 0, 6, 'QUOTED-PHOTO', {T0 + 700}, 1, 0, NULL);
+INSERT INTO message_add_on VALUES
+  (1, 10, 0, 'REACT-1', 1, 1, 6, {T0 + 1500}),
+  (2, 11, 0, 'REACT-2', 1, 2, 3, {T0 + 2500}),
+  (3, 10, 1, 'REACT-3', 1, 1, 0, {T0 + 3500});
+INSERT INTO message_add_on_reaction VALUES (1, '👍', {T0 + 1500}), (2, '❤️', {T0 + 2500}), (3, '😂', {T0 + 3500});
+"""
+
+REPLY_IOS_EXTRA = """
+CREATE TABLE ZWAMESSAGEINFO (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, Z_OPT INTEGER, ZMESSAGE INTEGER, ZRECEIPTINFO BLOB);
+INSERT INTO Z_PRIMARYKEY VALUES (11, 'WAMessageInfo', 0, 0);
+"""
+
+
+def _reply_inputs(tmp_path):
+    android = make_sqlite(tmp_path / "msgstore.db", REPLY_ANDROID)
+    ios = make_sqlite(tmp_path / "ChatStorage.sqlite", IOS + REPLY_IOS_EXTRA)
+    return android, ios
+
+
+def test_quoted_replies_and_reactions(tmp_path):
+    android, ios = _reply_inputs(tmp_path)
+    report, run = convert.convert(android, ios, None, None, owner_jid="32479999999")
+    db = sqlite3.connect(run / "files" / "ChatStorage.sqlite")
+    db.row_factory = sqlite3.Row
+    assert (report.replies, report.replies_without_sender, report.reactions) == (3, 0, 3)
+    assert report.not_converted_yet == {}
+    # A reply to a group member keeps the quoted member's LID, the text, and the label for quoted media.
+    bob = one(db, "SELECT i.ZMETADATA FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM "
+                  "WHERE m.ZSTANZAID = 'k-q1'")["ZMETADATA"]
+    assert b"QUOTED-BOB" in bob and b"bob says hi" in bob and b"888222@lid" in bob
+    mine = one(db, "SELECT i.ZMETADATA FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM "
+                   "WHERE m.ZSTANZAID = 'k-q2'")["ZMETADATA"]
+    assert b"QUOTED-ME" in mine and b"my earlier text" in mine and b"777001@lid" in mine
+    photo = one(db, "SELECT i.ZMETADATA FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM "
+                    "WHERE m.ZSTANZAID = 'k-q3'")["ZMETADATA"]
+    assert b"QUOTED-PHOTO" in photo and b"Photo" in photo
+    # Reactions are grouped per target message into ZWAMESSAGEINFO; own reactions carry no sender field.
+    first = one(db, "SELECT m.ZMESSAGEINFO, i.ZRECEIPTINFO FROM ZWAMESSAGE m JOIN ZWAMESSAGEINFO i "
+                    "ON i.Z_PK = m.ZMESSAGEINFO WHERE m.ZSTANZAID = 'k-q1'")
+    assert first["ZMESSAGEINFO"] and b"REACT-1" in first["ZRECEIPTINFO"] and b"REACT-3" in first["ZRECEIPTINFO"]
+    assert "👍".encode() in first["ZRECEIPTINFO"] and "😂".encode() in first["ZRECEIPTINFO"]
+    assert b"888222@lid" in first["ZRECEIPTINFO"]
+    second = one(db, "SELECT i.ZRECEIPTINFO FROM ZWAMESSAGE m JOIN ZWAMESSAGEINFO i ON i.Z_PK = m.ZMESSAGEINFO "
+                     "WHERE m.ZSTANZAID = 'k-q2'")["ZRECEIPTINFO"]
+    assert "❤️".encode() in second and b"999111@lid" in second
+    assert one(db, "SELECT Z_MAX FROM Z_PRIMARYKEY WHERE Z_NAME = 'WAMessageInfo'")[0] == \
+        one(db, "SELECT max(Z_PK) FROM ZWAMESSAGEINFO")[0]
+    assert report.checks["integrity"] == "ok"
+    db.close()
+
+
+def test_reply_sender_is_optional(tmp_path):
+    android, ios = _reply_inputs(tmp_path)
+    report, run = convert.convert(android, ios, None, None)
+    assert (report.replies, report.replies_without_sender, report.reactions) == (3, 1, 3)
+    db = sqlite3.connect(run / "files" / "ChatStorage.sqlite")
+    db.row_factory = sqlite3.Row
+    meta = one(db, "SELECT i.ZMETADATA FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM "
+                   "WHERE m.ZSTANZAID = 'k-q2'")["ZMETADATA"]
+    assert b"QUOTED-ME" in meta and b"777001@lid" not in meta
+    db.close()

@@ -79,9 +79,11 @@ def decrypt(encrypted: Path, key) -> tuple[bytes, BackupHeader]:
     # crypt12 backups have none.
     props = getattr(db, "props", None)
     info = props.get_proto() if props else None
+    # wa-crypt-tools 0.2 renamed protobuf fields to snake_case (jid_suffix).
+    suffix = (getattr(info, "jid_suffix", None) or getattr(info, "jidSuffix", None)) if info else None
     header = BackupHeader(
         app_version=(info.app_version or None) if info else None,
-        number_ends_with=(info.jidSuffix or None) if info else None,
+        number_ends_with=(suffix or None),
     )
     # A wrong key still "decrypts", into noise: only a clean zlib stream
     # holding a SQLite file proves the key matched.

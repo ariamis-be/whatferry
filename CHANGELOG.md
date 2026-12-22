@@ -3,6 +3,28 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Android → iPhone conversion now carries **quoted replies**
+  (`ZWAMEDIAITEM.ZMETADATA`) and **emoji reactions**
+  (`ZWAMESSAGEINFO.ZRECEIPTINFO`), written in the same protobuf shapes
+  WhatsApp uses. `whatferry convert --owner-jid <number|JID>` sets the
+  sender stored on replies to your own messages; phone-to-LID mappings are
+  also read from the iPhone account's `LID.sqlite` beside `ChatStorage.sqlite`.
+- The convert report and CLI print reply/reaction counts, and
+  `replies_without_sender`.
+
+### Fixed
+
+- Newly created chat sessions get `ZMESSAGECOUNTER = message count + 1`
+  (native iPhone sessions carry `max(ZSORT) + 1`), so the next message
+  arriving on the iPhone sorts after imported history instead of sharing the
+  last message's `ZSORT`.
+- `android inspect` accepts the renamed `jid_suffix` protobuf field used by
+  wa-crypt-tools 0.2 (and keeps working with 0.1's `jidSuffix`).
+
 ## [1.0.0] - 2026-11-19
 
 The first public release.
