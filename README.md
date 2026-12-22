@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ariamis-be/whatferry/master/resources/logo-dark.svg">
+  <img src="https://raw.githubusercontent.com/ariamis-be/whatferry/master/resources/logo-light.svg" width="100%" alt="whatferry, written by hand beside a drawing of a ferry on waves, a speech bubble rising from its funnel; under the name, your chats, carried across">
+</picture>
+
 # whatferry
 
 Move WhatsApp chats between Android and iPhone, in either direction, without
